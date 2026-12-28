@@ -18,13 +18,23 @@ export interface HttpTransportOptions {
   createServer: () =>
     | { connect(transport: StreamableHTTPServerTransport): Promise<void>; close(): Promise<void> }
     | Promise<{ connect(transport: StreamableHTTPServerTransport): Promise<void>; close(): Promise<void> }>;
+  sessionIdleMs?: number;
+  sessionSweepMs?: number;
 }
 
 const MCP_PATH = "/mcp";
 
+/**
+ * Each session holds a whole MCP server, and a client that exits without sending DELETE leaves its
+ * session behind. A session no client has touched for this long is closed.
+ */
+const SESSION_IDLE_MS = 30 * 60_000;
+const SESSION_SWEEP_MS = 60_000;
+
 interface Session {
   transport: StreamableHTTPServerTransport;
   server: { close(): Promise<void> };
+  lastSeen: number;
 }
 
 function readBody(req: IncomingMessage) {
@@ -56,6 +66,7 @@ function rpcError(res: ServerResponse, status: number, code: number, message: st
 
 export async function startHttpServer(options: HttpTransportOptions) {
   const sessions = new Map<string, Session>();
+  const sessionIdleMs = options.sessionIdleMs ?? SESSION_IDLE_MS;
 
   // Loopback-only by default, plus the SDK's Host/Origin checks, so a browser on
   // another origin cannot reach this server via DNS rebinding.
@@ -85,6 +96,14 @@ export async function startHttpServer(options: HttpTransportOptions) {
     logger.info(`Session closed: ${sessionId} (${sessions.size} active)`);
   }
 
+  const sweep = setInterval(() => {
+    const cutoff = Date.now() - sessionIdleMs;
+    for (const [sessionId, session] of sessions) {
+      if (session.lastSeen < cutoff) void closeSession(sessionId);
+    }
+  }, options.sessionSweepMs ?? SESSION_SWEEP_MS);
+  sweep.unref();
+
   async function handleInitialize(req: IncomingMessage, res: ServerResponse, body: unknown) {
     const server = await options.createServer();
     const transport = new StreamableHTTPServerTransport({
@@ -92,7 +111,7 @@ export async function startHttpServer(options: HttpTransportOptions) {
       enableDnsRebindingProtection: true,
       allowedHosts,
       onsessioninitialized: (sessionId) => {
-        sessions.set(sessionId, { transport, server });
+        sessions.set(sessionId, { transport, server, lastSeen: Date.now() });
         logger.info(`Session opened: ${sessionId} (${sessions.size} active)`);
       },
       onsessionclosed: (sessionId) => {
@@ -127,6 +146,7 @@ export async function startHttpServer(options: HttpTransportOptions) {
         const existing = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
 
         if (existing) {
+          existing.lastSeen = Date.now();
           return await existing.transport.handleRequest(req, res);
         }
 
@@ -167,6 +187,7 @@ export async function startHttpServer(options: HttpTransportOptions) {
   return {
     url: `http://${options.host}:${options.port}${MCP_PATH}`,
     async close() {
+      clearInterval(sweep);
       await Promise.all([...sessions.keys()].map(closeSession));
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     },
